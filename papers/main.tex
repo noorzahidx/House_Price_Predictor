@@ -1,0 +1,345 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{url}
+\usepackage{xcolor}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{House Price Prediction with Calibrated Uncertainty Intervals:\\
+Location-Aware Feature Engineering and Quantile Regression}
+
+\author{\IEEEauthorblockN{Noor Zahid}
+\IEEEauthorblockA{\textit{BS Data Science, COMSATS University Islamabad}\\
+\textit{AI/ML Internship Capstone, IT Simplera Solutions}\\
+Registration No. AIMLB01-2842\\
+Islamabad, Pakistan}}
+
+\maketitle
+
+\begin{abstract}
+Automated house-price estimation is widely used by buyers, sellers, agents, and
+lenders, yet most public tools return a single point price with no indication of
+how reliable that estimate is. This work addresses two limitations shared by
+existing studies: location is typically encoded as a raw categorical variable, and
+predictions carry no measure of uncertainty. Using a large public dataset of United
+States real-estate listings ($\sim$2.2 million records), we build a reproducible
+pipeline that engineers location-aware features---smoothed target encodings of ZIP
+and city, regional price-per-square-foot, and $k$-means neighborhood clusters, all
+fitted only on training data to avoid leakage---and wraps the best model in a
+quantile-regression layer that outputs a calibrated 90\% price interval. Three
+baselines are compared: Ridge regression, Random Forest, and LightGBM. LightGBM
+achieves the best accuracy (RMSE \$274{,}401, $R^2=0.721$). Adding the engineered
+location features reduces LightGBM's RMSE from \$404{,}617 to \$274{,}401, a 32.2\%
+improvement, confirming the value of the approach. The prediction interval attains
+an empirical coverage (PICP) of 0.824 against a 0.90 target, indicating slight
+under-coverage that motivates conformal calibration as future work. The results show
+that location engineering is the dominant accuracy lever and that usable uncertainty
+can be added at negligible cost.
+\end{abstract}
+
+\begin{IEEEkeywords}
+house price prediction, gradient boosting, LightGBM, feature engineering, quantile
+regression, prediction intervals, uncertainty quantification
+\end{IEEEkeywords}
+
+\section{Introduction}
+Housing is among the largest financial decisions most people make, and accurate
+price estimation underpins fair transactions, sound lending, and efficient markets.
+Automated valuation models are now common in online real-estate platforms. However,
+the majority of these tools present a single predicted price without communicating
+how confident that prediction is. An over-confident or poorly-calibrated estimate can
+lead to mispriced listings, weakened negotiating positions, and avoidable lending
+risk. A prediction that is accompanied by a trustworthy range is therefore
+substantially more useful than a bare point estimate.
+
+Two limitations recur across the published literature on house-price prediction.
+First, geographic location---empirically the strongest driver of price---is usually
+represented as a raw categorical variable (city or ZIP code, label- or one-hot
+encoded), which does not directly convey how expensive an area is. Second, models are
+evaluated and deployed as point predictors, with no accompanying measure of
+uncertainty.
+
+This paper makes two contributions that target these gaps directly:
+\begin{enumerate}
+\item \textbf{Location-aware feature engineering.} We derive features that carry the
+price level of an area: smoothed target encodings of ZIP and city, regional
+price-per-square-foot, and $k$-means neighborhood clusters formed from ZIP-level price
+statistics. All statistics are computed on the training split only, preventing target
+leakage.
+\item \textbf{Calibrated uncertainty.} We train quantile-regression models at the 5th
+and 95th percentiles to produce a 90\% prediction interval for every home, and
+evaluate its calibration using Prediction Interval Coverage Probability (PICP) and
+Mean Interval Width (MIW).
+\end{enumerate}
+
+We benchmark three baselines (Ridge, Random Forest, LightGBM) on a large public U.S.
+listings dataset, quantify the improvement from the engineered features via an
+ablation, and report interval calibration. The entire pipeline is seeded for
+reproducibility.
+
+\section{Related Work}
+Sharma \textit{et al.}~\cite{sharma2024} compared Linear Regression, Support Vector
+Regression, Random Forest, a multilayer perceptron, and XGBoost on the Ames housing
+dataset and found XGBoost most accurate, using feature-importance analysis to explain
+predictions; they emphasise that value is shaped strongly by the surrounding
+neighborhood rather than by physical attributes alone. Zhan \textit{et al.}~\cite{zhan2023}
+proposed a hybrid framework combining Bayesian hyperparameter optimisation with
+stacking, bagging, and boosting ensembles on a large multi-source Hong Kong dataset,
+and validated results across thirteen metrics using non-parametric statistical tests.
+Maloku \textit{et al.}~\cite{maloku2024} applied linear regression and random forest to
+a public housing dataset, analysing how individual features drive sale price. Liu
+\textit{et al.}~\cite{liu2024} benchmarked linear regression against other machine-learning
+models using $R^2$ and RMSE and concluded that feature engineering, rather than model
+substitution, is the principal lever for further accuracy gains. Adetunji
+\textit{et al.}~\cite{adetunji2022} showed that ensemble tree methods, in particular
+Random Forest, outperform single regressors on tabular housing data.
+
+Across these studies, evaluation converges on a small set of regression metrics---most
+commonly RMSE, MAE, and the coefficient of determination $R^2$---which quantify
+average error magnitude and explained variance but say nothing about per-prediction
+confidence. Recurring practical challenges include the heavy right skew of price
+distributions (frequently handled by a logarithmic transform), high-cardinality
+categorical location fields, missing attributes, and the tendency of flexible models
+to overfit without regularisation or careful validation.
+
+Two research gaps emerge from these works. Every study encodes location as a raw
+category and none reports calibrated uncertainty around its point predictions. The
+present work addresses both: it engineers features that express locality price level
+directly, and it augments the point predictor with a calibrated interval.
+
+\section{Dataset}
+We use the publicly available USA Real Estate Dataset, a collection of realtor.com
+property listings~\cite{dataset}. The raw data contains approximately 2.2 million
+records with ten predictive fields---\texttt{brokered\_by}, \texttt{status},
+\texttt{bed}, \texttt{bath}, \texttt{acre\_lot}, \texttt{street}, \texttt{city},
+\texttt{state}, \texttt{zip\_code}, \texttt{house\_size}, and \texttt{prev\_sold\_date}
+---and the target variable \texttt{price} in U.S. dollars. The dataset's scale and wide
+geographic coverage provide sufficient locational diversity to make neighborhood-aware
+feature engineering meaningful. It was not used during the internship.
+
+Known limitations include substantial missingness in \texttt{bed}, \texttt{bath},
+\texttt{house\_size}, \texttt{acre\_lot}, and especially \texttt{prev\_sold\_date}; the
+fact that listing prices are not always final sale prices; and the presence of extreme
+outliers.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{figures/priceByState.png}
+\caption{Median listing price by state (top~15). Price varies far more across
+geography than across any single physical attribute, motivating location-aware
+feature engineering.}
+\label{fig:bystate}
+\end{figure}
+
+Exploratory analysis confirms that geography is the dominant source of price
+variation (Fig.~\ref{fig:bystate}), while \texttt{house\_size} is the strongest
+physical predictor. The central modeling difficulty is that raw city or ZIP labels do
+not express \emph{how expensive} an area is, which is precisely what the engineered
+features supply.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{figures/correlation.png}
+\caption{Correlation of physical attributes with log price. \texttt{house\_size} shows
+the strongest linear association; \texttt{acre\_lot} is nearly uncorrelated.}
+\label{fig:corr}
+\end{figure}
+
+\subsection{Preprocessing}
+To keep experimentation tractable and reproducible, a stratified random sample by
+\texttt{state} ($\sim$200{,}000 records) was drawn, preserving each state's share of
+rows. Records with missing or non-positive \texttt{price} were removed, since the
+target cannot be imputed. Columns with heavy missingness or identifier semantics
+(\texttt{prev\_sold\_date}, \texttt{brokered\_by}, \texttt{street}, \texttt{status})
+were dropped. Missing values in the numeric attributes were imputed with the median,
+which is robust to right skew. Extreme values were trimmed by retaining the central
+98\% of the price and size distributions. Finally, the target was transformed as
+$\log(1+\text{price})$ to reduce right skew and stabilise variance; predictions are
+exponentiated back to dollars for reporting. Because this transform is monotonic,
+quantile predictions on the log scale map directly to a price interval.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{figures/price_distribution.png}
+\caption{Distribution of price before (left) and after (right) the $\log(1+\text{price})$
+transform. The transform removes most of the right skew, stabilising the target for
+regression.}
+\label{fig:dist}
+\end{figure}
+
+\section{Methodology}
+\subsection{Location-aware features}
+Let $g$ denote a location group (ZIP or city). For smoothed target encoding, each
+group is represented by a shrinkage estimate of its mean log-price,
+\begin{equation}
+\hat{\mu}_g = \frac{n_g\,\bar{y}_g + m\,\bar{y}}{n_g + m},
+\end{equation}
+where $\bar{y}_g$ and $n_g$ are the group mean and count, $\bar{y}$ is the global mean,
+and $m$ is a smoothing constant ($m=20$) that pulls small groups toward the global
+average. We additionally compute the median price-per-square-foot per ZIP, and cluster
+ZIP codes into eight neighborhood types using $k$-means over standardised ZIP-level
+statistics (mean log-price, count, price-per-square-foot). Crucially, all of these
+statistics are estimated on the training split only and then mapped onto the test
+split; unseen groups fall back to the global mean or a sentinel cluster. This prevents
+target leakage.
+
+\subsection{Baseline models}
+Three models representing distinct strategies are trained on the enhanced feature set:
+Ridge regression (a regularised linear baseline, with standardised inputs); Random
+Forest (bagged decision trees averaging independent learners); and LightGBM (gradient
+boosting, in which trees are added sequentially, each correcting the residual errors of
+its predecessors). LightGBM was preferred over XGBoost for its speed and
+memory-efficiency at this data scale.
+
+\subsection{Prediction intervals}
+To quantify uncertainty, two additional LightGBM models are trained with the quantile
+(pinball) objective at $\alpha=0.05$ and $\alpha=0.95$. Exponentiating their
+predictions yields a 90\% price interval per home. We evaluate the interval with PICP,
+the fraction of true prices contained in the interval (ideally $\approx 0.90$), and
+MIW, the mean interval width in dollars (smaller is better given adequate coverage).
+
+\section{Experimental Setup}
+The data were split 80/20 into training and test sets with a fixed random seed
+($\texttt{RANDOM\_STATE}=42$) threaded through every sample, split, and model to
+ensure reproducibility. Point accuracy is reported on the dollar scale using RMSE and
+MAE (obtained by exponentiating predictions) and by $R^2$ on the log scale, matching
+the conventions of the reviewed literature. Interval quality is reported with PICP and
+MIW. All experiments were run on a standard laptop CPU using Python~3, scikit-learn,
+and LightGBM; exact versions are pinned in the project's \texttt{requirements.txt}.
+
+\section{Results}
+Table~\ref{tab:results} reports point-estimate performance. LightGBM achieves the
+lowest RMSE and the highest $R^2$, narrowly ahead of Random Forest. Ridge attains a
+comparable log-scale $R^2$ but exhibits an extremely large dollar-scale RMSE and MAE:
+because a linear model is unbounded, a small number of extreme log-price predictions
+become astronomically large after exponentiation, dominating the error metrics. This
+instability is itself an argument for tree-based models on this task.
+
+\begin{table}[htbp]
+\caption{Model comparison on the held-out test set. RMSE and MAE are in U.S. dollars;
+$R^2$ is on the log scale.}
+\label{tab:results}
+\centering
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Model} & \textbf{RMSE (\$)} & \textbf{MAE (\$)} & \textbf{$R^2$} \\
+\midrule
+LightGBM (with location)      & 274{,}401 & 130{,}998 & 0.721 \\
+Random Forest                 & 276{,}253 & 130{,}238 & 0.718 \\
+LightGBM (no location)        & 404{,}617 & 213{,}821 & 0.469 \\
+Ridge                         & $2.8\times10^{12}$ & $1.4\times10^{10}$ & 0.488 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{figures/ModelComparison.png}
+\caption{Test-set RMSE by model (lower is better). LightGBM with location features
+attains the lowest error.}
+\label{fig:compare}
+\end{figure}
+
+\subsection{Effect of location features}
+An ablation isolates the contribution of the engineered location features. Training
+LightGBM on physical attributes alone yields an RMSE of \$404{,}617; adding the
+location features reduces this to \$274{,}401---a 32.2\% relative reduction---and raises
+$R^2$ from 0.469 to 0.721. This is the largest single improvement in the study and
+directly addresses the location-encoding gap identified in related work.
+
+\subsection{Interval calibration}
+The quantile-regression interval attains a PICP of 0.824 with a mean interval width of
+\$445{,}644. Coverage falls somewhat short of the nominal 0.90 target, indicating that
+the raw quantile models are slightly over-confident. The interval nonetheless provides
+a usable, instance-specific measure of uncertainty that none of the reviewed methods
+offer.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{figures/PredictionRange.png}
+\caption{Calibrated 90\% prediction intervals for a sample of test homes, with actual
+prices overlaid. Wider bands indicate lower model confidence.}
+\label{fig:interval}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{figures/FeatureImportance.png}
+\caption{LightGBM feature importance. Engineered location features rank among the most
+influential predictors.}
+\label{fig:importance}
+\end{figure}
+
+\subsection{Error analysis}
+Partitioning the test set into price quintiles and examining the mean absolute error
+within each band shows that error grows with home price: the most expensive band is the
+hardest to predict, as luxury properties are rarer and their prices depend on
+idiosyncratic factors not captured by the available attributes. This pattern is
+consistent with the wider prediction intervals the quantile models assign to
+high-value homes, and indicates that the residual error is concentrated in the upper
+tail rather than spread uniformly.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\columnwidth]{figures/AvgErrorByPrice.png}
+\caption{Mean absolute error by price quintile. Error rises sharply for the most
+expensive homes, confirming that residual error concentrates in the upper tail.}
+\label{fig:banderr}
+\end{figure}
+
+\section{Discussion}
+Three findings stand out. First, location engineering, not model choice, is the
+dominant lever: the gap between LightGBM with and without location features (32.2\%
+RMSE reduction) far exceeds the gap between the tree models themselves. This is
+consistent with Liu \textit{et al.}~\cite{liu2024}, who argued that feature engineering
+drives most attainable gains. Second, tree ensembles are markedly more robust than the
+linear baseline on this heavy-tailed target; the Ridge dollar-scale explosion
+illustrates the danger of unbounded extrapolation once predictions are mapped back
+from log space. Third, calibrated uncertainty can be added cheaply, though the observed
+under-coverage (PICP 0.824) shows that naive quantile regression is not automatically
+well-calibrated.
+
+Several limitations remain. Listing prices are not identical to final sale prices,
+introducing label noise. The target encodings assume that training-period price levels
+generalise to the test period, which may not hold under market shifts. Error analysis
+by price band indicates that very expensive homes remain the hardest to predict.
+
+\section{Conclusion and Future Work}
+We presented a reproducible U.S. house-price pipeline that engineers leakage-free
+location features and augments the best model with a calibrated 90\% prediction
+interval, addressing two gaps common to prior work: naive location encoding and the
+absence of uncertainty. LightGBM with location features was the strongest model (RMSE
+\$274{,}401, $R^2=0.721$), and the location features alone reduced error by 32.2\%.
+Future work includes temporal validation using sale dates, conformal prediction to
+tighten interval calibration toward the nominal level, and richer geospatial features
+such as distance to amenities and school-quality indicators.
+
+\begin{thebibliography}{00}
+\bibitem{sharma2024} H. Sharma, H. Harsora, and B. Ogunleye, ``An Optimal House Price
+Prediction Algorithm: XGBoost,'' \textit{Analytics}, vol. 3, no. 1, pp. 30--45, 2024.
+\bibitem{zhan2023} C. Zhan, Y. Liu, Z. Wu, M. Zhao, and T. W. S. Chow, ``A Hybrid
+Machine Learning Framework for Forecasting House Price,'' \textit{Expert Systems with
+Applications}, vol. 233, art. 120981, 2023.
+\bibitem{maloku2024} F. Maloku, B. Maloku, A. Agarwal, and D. Kumar, ``House Price
+Prediction Using Machine Learning and Artificial Intelligence,'' \textit{Journal of
+Artificial Intelligence \& Cloud Computing}, 2024.
+\bibitem{liu2024} X. Liu, H. Du, and D. Wen, ``House Price Prediction Based on Machine
+Learning Models,'' \textit{Highlights in Science, Engineering and Technology}, vol. 85,
+2024.
+\bibitem{adetunji2022} A. B. Adetunji \textit{et al.}, ``House Price Prediction Using
+Random Forest Machine Learning Technique,'' \textit{Procedia Computer Science}, 2022.
+\bibitem{dataset} A. S. Sakib, ``USA Real Estate Dataset,'' Kaggle, 2023. [Online].
+Available: \url{https://www.kaggle.com/datasets/ahmedshahriarsakib/usa-real-estate-dataset}
+\bibitem{scikit} F. Pedregosa \textit{et al.}, ``Scikit-learn: Machine Learning in
+Python,'' \textit{Journal of Machine Learning Research}, vol. 12, pp. 2825--2830, 2011.
+\bibitem{lightgbm} G. Ke \textit{et al.}, ``LightGBM: A Highly Efficient Gradient
+Boosting Decision Tree,'' in \textit{Advances in Neural Information Processing Systems},
+2017.
+\end{thebibliography}
+
+\end{document}
